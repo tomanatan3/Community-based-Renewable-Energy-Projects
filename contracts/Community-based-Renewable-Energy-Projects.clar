@@ -66,6 +66,14 @@
     }
 )
 
+(define-map project-refunds
+    {
+        project-id: uint,
+        participant: principal,
+    }
+    { refunded: bool }
+)
+
 (define-public (create-project
         (name (string-ascii 50))
         (description (string-ascii 200))
@@ -312,6 +320,63 @@
         (asserts! (<= new-rate u1000) err-insufficient-funds)
         (var-set platform-fee-rate new-rate)
         (ok true)
+    )
+)
+
+(define-public (finalize-project (project-id uint))
+    (let (
+            (project-data (unwrap! (map-get? projects { project-id: project-id }) err-not-found))
+            (current-height stacks-block-height)
+        )
+        (asserts! (is-eq (get status project-data) "funding")
+            err-project-inactive
+        )
+        (asserts! (>= current-height (get deadline project-data))
+            err-project-inactive
+        )
+        (asserts!
+            (< (get raised-amount project-data) (get target-amount project-data))
+            err-funding-complete
+        )
+        (map-set projects { project-id: project-id }
+            (merge project-data { status: "failed" })
+        )
+        (ok true)
+    )
+)
+
+(define-public (claim-refund (project-id uint))
+    (let (
+            (project-data (unwrap! (map-get? projects { project-id: project-id }) err-not-found))
+            (participant-data (unwrap!
+                (map-get? project-participants {
+                    project-id: project-id,
+                    participant: tx-sender,
+                })
+                err-not-participant
+            ))
+            (refund-record (map-get? project-refunds {
+                project-id: project-id,
+                participant: tx-sender,
+            }))
+            (already-refunded (default-to false (get refunded refund-record)))
+            (amount (get contribution participant-data))
+        )
+        (asserts! (is-eq (get status project-data) "failed") err-project-inactive)
+        (asserts! (not already-refunded) err-already-claimed)
+        (asserts! (> amount u0) err-no-rewards)
+        (let ((recipient tx-sender))
+            (try! (as-contract (stx-transfer? amount tx-sender recipient)))
+        )
+        (map-set project-refunds {
+            project-id: project-id,
+            participant: tx-sender,
+        } { refunded: true }
+        )
+        (map-set projects { project-id: project-id }
+            (merge project-data { raised-amount: (- (get raised-amount project-data) amount) })
+        )
+        (ok amount)
     )
 )
 
