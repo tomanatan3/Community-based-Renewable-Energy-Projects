@@ -8,6 +8,8 @@
 (define-constant err-not-participant (err u106))
 (define-constant err-already-claimed (err u107))
 (define-constant err-no-rewards (err u108))
+(define-constant err-invalid-milestone (err u109))
+(define-constant err-milestone-not-ready (err u110))
 
 (define-data-var next-project-id uint u1)
 (define-data-var total-projects uint u0)
@@ -74,6 +76,30 @@
     { refunded: bool }
 )
 
+(define-map project-milestones
+    {
+        project-id: uint,
+        milestone-id: uint,
+    }
+    {
+        description: (string-ascii 200),
+        funding-percentage: uint,
+        completed: bool,
+        completed-at: uint,
+        verified-by: (optional principal),
+    }
+)
+
+(define-map project-milestone-config
+    { project-id: uint }
+    {
+        total-milestones: uint,
+        completed-milestones: uint,
+        released-amount: uint,
+        milestone-based: bool,
+    }
+)
+
 (define-public (create-project
         (name (string-ascii 50))
         (description (string-ascii 200))
@@ -108,6 +134,13 @@
             total-rewards: u0,
             distributed-rewards: u0,
             reward-rate: u100,
+        })
+
+        (map-set project-milestone-config { project-id: project-id } {
+            total-milestones: u0,
+            completed-milestones: u0,
+            released-amount: u0,
+            milestone-based: false,
         })
 
         (var-set next-project-id (+ project-id u1))
@@ -451,4 +484,152 @@
         )
         err-not-found
     )
+)
+
+(define-public (add-project-milestone
+        (project-id uint)
+        (description (string-ascii 200))
+        (funding-percentage uint)
+    )
+    (let (
+            (project-data (unwrap! (map-get? projects { project-id: project-id }) err-not-found))
+            (milestone-config (unwrap!
+                (map-get? project-milestone-config { project-id: project-id })
+                err-not-found
+            ))
+            (milestone-id (+ (get total-milestones milestone-config) u1))
+        )
+        (asserts! (is-eq tx-sender (get creator project-data)) err-owner-only)
+        (asserts! (is-eq (get status project-data) "funding")
+            err-project-inactive
+        )
+        (asserts! (> funding-percentage u0) err-invalid-milestone)
+        (asserts! (<= funding-percentage u100) err-invalid-milestone)
+        (map-set project-milestones {
+            project-id: project-id,
+            milestone-id: milestone-id,
+        } {
+            description: description,
+            funding-percentage: funding-percentage,
+            completed: false,
+            completed-at: u0,
+            verified-by: none,
+        })
+        (map-set project-milestone-config { project-id: project-id }
+            (merge milestone-config {
+                total-milestones: milestone-id,
+                milestone-based: true,
+            })
+        )
+        (ok milestone-id)
+    )
+)
+
+(define-public (complete-milestone
+        (project-id uint)
+        (milestone-id uint)
+    )
+    (let (
+            (project-data (unwrap! (map-get? projects { project-id: project-id }) err-not-found))
+            (milestone-data (unwrap!
+                (map-get? project-milestones {
+                    project-id: project-id,
+                    milestone-id: milestone-id,
+                })
+                err-not-found
+            ))
+            (milestone-config (unwrap!
+                (map-get? project-milestone-config { project-id: project-id })
+                err-not-found
+            ))
+        )
+        (asserts! (is-eq tx-sender (get creator project-data)) err-owner-only)
+        (asserts!
+            (or
+                (is-eq (get status project-data) "active")
+                (is-eq (get status project-data) "funded")
+            )
+            err-project-inactive
+        )
+        (asserts! (not (get completed milestone-data)) err-already-claimed)
+        (asserts!
+            (is-eq milestone-id
+                (+ (get completed-milestones milestone-config) u1)
+            )
+            err-milestone-not-ready
+        )
+        (map-set project-milestones {
+            project-id: project-id,
+            milestone-id: milestone-id,
+        }
+            (merge milestone-data {
+                completed: true,
+                completed-at: stacks-block-height,
+                verified-by: (some tx-sender),
+            })
+        )
+        (map-set project-milestone-config { project-id: project-id }
+            (merge milestone-config { completed-milestones: (+ (get completed-milestones milestone-config) u1) })
+        )
+        (ok true)
+    )
+)
+
+(define-public (release-milestone-funds
+        (project-id uint)
+        (milestone-id uint)
+    )
+    (let (
+            (project-data (unwrap! (map-get? projects { project-id: project-id }) err-not-found))
+            (milestone-data (unwrap!
+                (map-get? project-milestones {
+                    project-id: project-id,
+                    milestone-id: milestone-id,
+                })
+                err-not-found
+            ))
+            (milestone-config (unwrap!
+                (map-get? project-milestone-config { project-id: project-id })
+                err-not-found
+            ))
+        )
+        (asserts! (is-eq tx-sender (get creator project-data)) err-owner-only)
+        (asserts! (get completed milestone-data) err-milestone-not-ready)
+        (asserts! (get milestone-based milestone-config) err-project-inactive)
+        (let (
+                (release-amount (/
+                    (* (get raised-amount project-data)
+                        (get funding-percentage milestone-data)
+                    )
+                    u100
+                ))
+                (already-released (get released-amount milestone-config))
+                (remaining-funds (- (get raised-amount project-data) already-released))
+                (actual-release (if (> release-amount remaining-funds)
+                    remaining-funds
+                    release-amount
+                ))
+            )
+            (asserts! (> actual-release u0) err-no-rewards)
+            (try! (as-contract (stx-transfer? actual-release tx-sender (get creator project-data))))
+            (map-set project-milestone-config { project-id: project-id }
+                (merge milestone-config { released-amount: (+ already-released actual-release) })
+            )
+            (ok actual-release)
+        )
+    )
+)
+
+(define-read-only (get-project-milestone
+        (project-id uint)
+        (milestone-id uint)
+    )
+    (map-get? project-milestones {
+        project-id: project-id,
+        milestone-id: milestone-id,
+    })
+)
+
+(define-read-only (get-milestone-config (project-id uint))
+    (map-get? project-milestone-config { project-id: project-id })
 )
